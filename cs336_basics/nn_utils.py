@@ -2,17 +2,78 @@ import torch
 from typing import Iterable
 
 # uv run pytest -k test_softmax_matches_pytorch
+@torch.compile
 def softmax(x:torch.Tensor, dim:int) -> torch.Tensor:
     # [..., d_model] -> [..., d_model]
     x_exp = torch.exp(x - x.max(dim=dim, keepdim=True).values)
     return x_exp / x_exp.sum(dim=dim,keepdim=True)
 
 # uv run pytest -k test_cross_entropy
+@torch.compile
 def cross_entropy(inputs:torch.Tensor, targets:torch.Tensor) -> torch.Tensor:
     # (batch_size, num_classes), (batch_size,) -> scalar
-    inputs = inputs - inputs.max(dim=-1, keepdim=True).values  # for numerical stability
-    log_probs = inputs - torch.logsumexp(inputs, dim=-1, keepdim=True)
-    return -log_probs.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1).mean()
+    return - inputs.log_softmax(dim=-1).gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1).mean()
+
+@torch.compile
+def reverse_kl(logits:torch.Tensor) -> torch.Tensor:
+    # (..., T+1, num_classes) -> (..., T) -> scalar
+    log_probs_all = logits.log_softmax(dim=-1)
+    log_probs = log_probs_all[..., :-1, :]
+    next_log_probs = log_probs_all[..., 1:, :].detach() # stop gradient
+    return (log_probs.exp() * (log_probs - next_log_probs)).sum(dim=-1).mean()  # (..., T) -> scalar
+
+@torch.compile
+def reverse_kl_sampled(logits:torch.Tensor) -> torch.Tensor:
+    # (..., T+1, num_classes) -> (..., T) -> scalar
+    log_probs_all = logits.log_softmax(dim=-1)
+    log_probs = log_probs_all[..., :-1, :] # (..., T, V)
+    next_log_probs = log_probs_all[..., 1:, :].detach() # (..., T, V) stop gradient
+
+    # sample the token
+    gumbel_noise = -torch.empty_like(log_probs).exponential_().log()
+    sampled_index = (log_probs + gumbel_noise).argmax(dim=-1)  # (..., T)
+
+    return (log_probs - next_log_probs).gather(
+        dim=-1, index=sampled_index.unsqueeze(-1)
+    ).squeeze(-1).mean()  # (..., T) -> scalar
+
+@torch.compile
+def forward_reverse_kl_sampled(logits:torch.Tensor, index:torch.Tensor) -> torch.Tensor:
+    # (..., T+1, num_classes) -> (..., T) -> scalar
+    log_probs_all = logits.log_softmax(dim=-1)
+    log_probs = log_probs_all[..., :-1, :] # (..., T, V)
+    next_log_probs = log_probs_all[..., 1:, :].detach() # (..., T, V) stop gradient
+
+    # sample the token
+    gumbel_noise = -torch.empty_like(log_probs).exponential_().log()
+    sampled_index = (log_probs + gumbel_noise).argmax(dim=-1)  # (..., T)
+
+    foward_kl = - log_probs.gather(
+        dim=-1, index=index.unsqueeze(-1)
+    ).squeeze(-1) # (..., T)
+
+    reverse_kl_sampled = (log_probs - next_log_probs).gather(
+        dim=-1, index=sampled_index.unsqueeze(-1)
+    ).squeeze(-1) # (..., T)
+
+    return (foward_kl + reverse_kl_sampled).mean()  # (..., T) -> scalar
+
+@torch.compile
+def forward_kl_reverse_entropy(logits:torch.Tensor, index:torch.Tensor) -> torch.Tensor:
+    # (..., T, num_classes)
+    log_probs = logits.log_softmax(dim=-1)
+    gumbel_noise = -torch.empty_like(log_probs).exponential_().log()
+    sampled = (log_probs + gumbel_noise).argmax(dim=-1)  # (..., T)
+
+    foward_kl = - log_probs.gather(
+        dim=-1, index=index.unsqueeze(-1)
+    ).squeeze(-1) # (..., T)
+
+    reverse_entropy = log_probs.gather(
+        dim=-1, index=sampled.unsqueeze(-1)
+    ).squeeze(-1) # (..., T)
+
+    return (foward_kl + reverse_entropy).mean()  # (..., T) -> scalar
 
 def grad_norm(parameters: Iterable[torch.nn.Parameter]) -> float:
     total_norm = 0.0
